@@ -29,11 +29,10 @@ By default a `Webview` widget has the fixed height set by `height=` in the sitem
 
 The sitemap `height=` stays as the initial/reserve height. Without the meta nothing changes.
 
-- Only pages served from the same origin as Basic UI are supported (for example `/static/...`). Other origins and browsers without `ResizeObserver` behave as before.
-- The frame grows and shrinks with the page. When the mode is active Basic UI sets `data-openhab-webview-height="auto"` on `<html>` and dispatches an `openhab-webview-height` event on the page's `window`, so the page knows it must not stretch to fill the frame (for example by dropping `height: 100vh` or `html { height: 100% }`). Content with `position: absolute` or `fixed` is not counted.
-- The height is capped at the larger of 4 screen heights and the sitemap height, and is frozen (with a console warning) if the page grows along with its frame or if the height oscillates.
-
-<!-- TODO: link the contract issue (#<CONTRACT_ISSUE>) and the openhab-docs page once they exist. -->
+- Same-origin pages are observed directly and the frame grows and shrinks with the page.
+- When the mode is active Basic UI sets `data-openhab-webview-height="auto"` on `<html>` and dispatches a `openhab-webview-height` event on the page's `window`, so the page knows it must not stretch to fill the frame.
+- Pages from another origin can use `postMessage` to `window.parent`: `{type: "openhab-webview-height", height: <css px>}`. Basic UI asks with `{type: "openhab-webview-height-request"}` after every load and answers once per document with `{type: "openhab-webview-height-ack"}`; the page may re-send its height until it gets the ack.
+- The height is capped at the larger of 4 screen heights and the sitemap height and frozen (with a console warning) if the page grows along with its frame, for example with `height: 100vh`, or if the height oscillates.
 
 ## Accessing Sitemaps
 
