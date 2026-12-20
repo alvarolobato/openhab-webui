@@ -803,6 +803,287 @@
 		_t.destroy = function() {};
 	}
 
+	/* class ControlWebview extends Control
+	 *
+	 * Optional automatic height for webview iframes. A page opts in with
+	 * <meta name="openhab-webview-height" content="auto">. Without it the iframe keeps
+	 * the height from the sitemap.
+	 *
+	 * Same origin: the content is observed directly (ResizeObserver) and the frame follows it.
+	 * Other origin: the page sends {type: "openhab-webview-height", height: <css px>} to window.parent.
+	 * Because the page may do that before this control is listening, the control asks with
+	 * {type: "openhab-webview-height-request"} when it hooks up and after every load; the page
+	 * should answer with its height and may also keep re-sending it until it receives
+	 * {type: "openhab-webview-height-ack"} (sent once per loaded document).
+	 *
+	 * Measure: the bounding box of the root element, so it can shrink again. Caveats for pages:
+	 * - with html{height:100%} the measure equals the frame and never changes; once the container
+	 *   has acknowledged (attribute data-openhab-webview-height on <html>, event "openhab-webview-height")
+	 *   the page must drop it;
+	 * - content with position:absolute/fixed does not count.
+	 *
+	 * Loop guards: the height is capped at the larger of 4 screens (recomputed on window resize) and the sitemap height and frozen,
+	 * until the next load of the iframe, when the content grows by what the frame grew
+	 * (page sized against its frame, e.g. height:100vh) or when the height oscillates.
+	 * Same origin: causality is checked deterministically (measure again right after
+	 * setting the height). Other origin: growth within 1 s of our own adjustment.
+	 * Growth that is not caused by our adjustment (rows added now and then) never freezes.
+	 *
+	 * Limitation: a message from the previous document that arrives before the new one fires
+	 * "load" cannot be told apart (same window); it is discarded by the reset done on load.
+	 */
+	function ControlWebview(parentNode) {
+		Control.call(this, parentNode);
+
+		var
+			_t = this,
+			superDestroy = _t.destroy,
+			META_NAME = "openhab-webview-height",
+			ATTR_NAME = "data-openhab-webview-height",
+			MAX_SCREENS = 4,
+			DEBOUNCE_MS = 100,
+			FREEZE_AFTER = 5,
+			TOLERANCE = 2,
+			CAUSAL_MS = 1000, // postMessage pages: the page needs a debounce and a round trip to react
+			OSCILLATION_WINDOW_MS = 2000,
+			OSCILLATION_CHANGES = 6,
+			iframe = _t.parentNode.querySelector("iframe"),
+			observer = null,
+			timer = null,
+			pending = 0,
+			lastGrowth = 0,
+			sameGrowthCount = 0,
+			frozen = false,
+			acked = false,
+			measureTarget = null,
+			lastMeasured = 0,
+			lastAdjust = 0,
+			lastDirection = 0,
+			directionChanges = [];
+
+		function maxHeight() {
+			// Never less than the sitemap height, which is what is shown without the automatic mode
+			return Math.max(MAX_SCREENS * (window.innerHeight || 800), parseInt(iframe.getAttribute("height"), 10) || 0);
+		}
+
+		function stopObserving() {
+			if (observer !== null) {
+				observer.disconnect();
+				observer = null;
+			}
+			clearTimeout(timer);
+			timer = null;
+			measureTarget = null;
+			lastMeasured = 0;
+		}
+
+		/* Per loaded document: a freeze only lasts until the iframe loads something. */
+		function resetGuards() {
+			frozen = false;
+			acked = false;
+			lastGrowth = 0;
+			sameGrowthCount = 0;
+			lastDirection = 0;
+			directionChanges = [];
+			lastAdjust = 0;
+		}
+
+		function currentHeight() {
+			return Math.round(iframe.getBoundingClientRect().height);
+		}
+
+		/* The root element's own box, so the measure can shrink (scrollHeight never goes below the viewport). */
+		function measureDocument() {
+			return measureTarget === null ? 0 : measureTarget.getBoundingClientRect().height;
+		}
+
+		function freeze(current, reason) {
+			frozen = true;
+			stopObserving();
+			if (window.console) {
+				window.console.warn("Webview height frozen at " + current + "px: " + reason);
+			}
+		}
+
+		/* Apply a measured content height with the loop guards. */
+		function applyHeight(measured) {
+			var
+				current,
+				growth,
+				direction,
+				now = Date.now(),
+				sameOrigin = measureTarget !== null,
+				previousAdjust = lastAdjust,
+				contentGrowth;
+
+			if (frozen || !isFinite(measured) || measured <= 0) {
+				return;
+			}
+			lastMeasured = measured;
+			measured = Math.min(Math.ceil(measured), maxHeight());
+			current = currentHeight();
+			if (Math.abs(measured - current) <= 1) {
+				return;
+			}
+			growth = measured - current;
+			direction = growth > 0 ? 1 : -1;
+			if (lastDirection !== 0 && direction !== lastDirection) {
+				directionChanges.push(now);
+			}
+			lastDirection = direction;
+			directionChanges = directionChanges.filter(function(t) {
+				return now - t <= OSCILLATION_WINDOW_MS;
+			});
+			if (directionChanges.length >= OSCILLATION_CHANGES) {
+				freeze(current, "the height keeps oscillating");
+				return;
+			}
+
+			iframe.style.height = measured + "px";
+			lastAdjust = now;
+
+			if (sameOrigin) {
+				// Measure again now (forces layout): did the content grow by what the frame grew?
+				contentGrowth = measureDocument() - measured;
+				if (growth > 0 && contentGrowth > 0 && Math.abs(contentGrowth - growth) <= TOLERANCE) {
+					sameGrowthCount++;
+				} else {
+					sameGrowthCount = 0;
+				}
+			} else {
+				// No layout access: growth that comes right after our own adjustment
+				if (growth > 0 && lastGrowth > 0 && now - previousAdjust <= CAUSAL_MS &&
+						Math.abs(growth - lastGrowth) <= TOLERANCE) {
+					sameGrowthCount++;
+				} else {
+					sameGrowthCount = 0;
+				}
+			}
+			lastGrowth = growth > 0 ? growth : 0;
+			if (sameGrowthCount >= FREEZE_AFTER) {
+				freeze(measured, "the page grows with its frame (height:100vh?)");
+			}
+		}
+
+		function scheduleHeight(measured, doc) {
+			pending = measured;
+			clearTimeout(timer);
+			timer = setTimeout(function() {
+				timer = null;
+				// Ignore a late measure of a document that has been replaced
+				if (doc !== undefined && iframe.contentDocument !== doc) {
+					return;
+				}
+				applyHeight(pending);
+			}, DEBOUNCE_MS);
+		}
+
+		function requestHeight() {
+			try {
+				if (iframe.contentWindow !== null) {
+					iframe.contentWindow.postMessage({ type: META_NAME + "-request" }, "*");
+				}
+			} catch (e) {
+				// ignore
+			}
+		}
+
+		function onLoad() {
+			var
+				win,
+				doc = null,
+				meta = null,
+				Observer;
+
+			stopObserving();
+			resetGuards();
+			// Back to the sitemap height; a new document that opts in is measured again
+			iframe.style.height = "";
+			win = iframe.contentWindow;
+			try {
+				doc = iframe.contentDocument; // null for another origin
+			} catch (e) {
+				doc = null;
+			}
+			if (doc === null) {
+				requestHeight();
+				return;
+			}
+			meta = doc.querySelector("meta[name='" + META_NAME + "']");
+			if (meta === null || (meta.getAttribute("content") || "").trim().toLowerCase() !== "auto") {
+				return;
+			}
+			Observer = win.ResizeObserver || window.ResizeObserver;
+			if (!Observer) {
+				return; // cannot follow the content: do not acknowledge, keep the fixed height
+			}
+			measureTarget = doc.documentElement;
+			observer = new Observer(function() {
+				scheduleHeight(measureDocument(), doc);
+			});
+			observer.observe(doc.documentElement);
+			doc.documentElement.setAttribute(ATTR_NAME, "auto");
+			win.dispatchEvent(new win.Event(META_NAME));
+			acked = true;
+			applyHeight(measureDocument());
+		}
+
+		function onMessage(event) {
+			var
+				data = event.data;
+
+			if (iframe === null || event.source !== iframe.contentWindow || !data || typeof data !== "object") {
+				return;
+			}
+			// Same-origin pages with the meta are observed directly
+			if (data.type !== META_NAME || measureTarget !== null) {
+				return;
+			}
+			if (typeof data.height !== "number" || !isFinite(data.height) || data.height <= 0) {
+				return;
+			}
+			if (!acked) {
+				acked = true;
+				try {
+					event.source.postMessage({ type: META_NAME + "-ack" }, event.origin === "null" ? "*" : event.origin);
+				} catch (e) {
+					// ignore
+				}
+			}
+			if (!frozen) {
+				scheduleHeight(data.height);
+			}
+		}
+
+		function onResize() {
+			if (!frozen && lastMeasured > 0) {
+				scheduleHeight(lastMeasured);
+			}
+		}
+
+		_t.destroy = function() {
+			stopObserving();
+			window.removeEventListener("message", onMessage);
+			window.removeEventListener("resize", onResize);
+			if (iframe !== null) {
+				iframe.removeEventListener("load", onLoad);
+			}
+			superDestroy.call(_t);
+		};
+
+		if (iframe !== null) {
+			iframe.addEventListener("load", onLoad);
+			window.addEventListener("message", onMessage);
+			window.addEventListener("resize", onResize);
+			// The iframe may already be loaded when the control is created
+			if (iframe.contentDocument && iframe.contentDocument.readyState === "complete") {
+				onLoad();
+			} else if (iframe.contentWindow !== null && iframe.contentDocument === null) {
+				requestHeight();
+			}
+		}
+	}
+
 	/* class ControlImage */
 	function ControlImage(parentNode, callSuper) {
 		// Some controls combine Image functionality with
@@ -3580,8 +3861,10 @@
 					appendControl(new ControlMap(e));
 					break;
 				case "video":
-				case "webview":
 					appendControl(new Control(e));
+					break;
+				case "webview":
+					appendControl(new ControlWebview(e));
 					break;
 				default:
 					break;
